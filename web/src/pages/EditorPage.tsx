@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
@@ -10,6 +10,8 @@ import { DocumentsApi } from '../api/documents';
 import type { DocumentRecord } from '../api/documents';
 import { env } from '../config/env';
 import { AppShell } from '../components/AppShell';
+import { ConflictDebugger } from '../components/ConflictDebugger';
+import type { OperationDiff, OperationEntry, OperationKind } from '../types/operations';
 
 interface Collaborator {
   name: string;
@@ -58,6 +60,11 @@ export const EditorPage = () => {
   const [title, setTitle] = useState('');
   const [savingTitle, setSavingTitle] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [operationHistory, setOperationHistory] = useState<OperationEntry[]>([]);
+  const [replayIndex, setReplayIndex] = useState<number | null>(null);
+  const [isPlayingTimeline, setIsPlayingTimeline] = useState(false);
+  const textSnapshotRef = useRef('');
+  const resolvingEntryRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!id) {
@@ -113,6 +120,13 @@ export const EditorPage = () => {
     };
   }, [id, identity]);
 
+  useEffect(() => {
+    setOperationHistory([]);
+    setReplayIndex(null);
+    setIsPlayingTimeline(false);
+    textSnapshotRef.current = '';
+  }, [id]);
+
   const editorOptions = useMemo(() => {
     if (!provider || !collabDoc) {
       return {
@@ -135,6 +149,91 @@ export const EditorPage = () => {
 
   const editor = useEditor(editorOptions, [editorOptions]);
 
+  useEffect(() => {
+    if (editor) {
+      textSnapshotRef.current = editor.getText();
+    }
+  }, [editor]);
+
+  useEffect(() => {
+    if (!collabDoc || !editor) {
+      return;
+    }
+
+    const handleUpdate = (_update: Uint8Array, _origin: unknown, _doc: Y.Doc, transaction: Y.Transaction) => {
+      const snapshotText = editor.getText();
+      const snapshotJson = editor.getJSON();
+      const previousText = textSnapshotRef.current ?? '';
+      const diff = computeDiff(previousText, snapshotText);
+      const isResolution = resolvingEntryRef.current !== null;
+      const entry: OperationEntry = {
+        id: uniqueId(),
+        timestamp: Date.now(),
+        actor: transaction.local ? 'local' : 'remote',
+        kind: isResolution ? 'resolution' : determineKind(diff),
+        summary: summarizeOperation(diff, transaction.local ? 'Local' : 'Remote', isResolution),
+        snapshotText,
+        snapshotJson,
+        diff,
+        conflictsWith: [],
+        resolutionOf: resolvingEntryRef.current ?? undefined,
+      };
+      resolvingEntryRef.current = null;
+      textSnapshotRef.current = snapshotText;
+      setOperationHistory((prev) => {
+        const appended = [...prev, entry];
+        const trimmed =
+          appended.length > MAX_HISTORY ? appended.slice(appended.length - MAX_HISTORY) : appended;
+        return flagConflicts(trimmed);
+      });
+    };
+
+    collabDoc.on('updateV2', handleUpdate);
+    return () => {
+      collabDoc.off('updateV2', handleUpdate);
+    };
+  }, [collabDoc, editor]);
+
+  useEffect(() => {
+    if (!operationHistory.length) {
+      setReplayIndex(null);
+      setIsPlayingTimeline(false);
+      return;
+    }
+    setReplayIndex((current) => {
+      if (current === null) {
+        return operationHistory.length - 1;
+      }
+      return Math.min(current, operationHistory.length - 1);
+    });
+  }, [operationHistory.length]);
+
+  useEffect(() => {
+    if (!isPlayingTimeline || operationHistory.length === 0) {
+      return;
+    }
+    const interval = setInterval(() => {
+      setReplayIndex((current) => {
+        if (current === null) {
+          return 0;
+        }
+        if (current >= operationHistory.length - 1) {
+          setIsPlayingTimeline(false);
+          return operationHistory.length - 1;
+        }
+        return current + 1;
+      });
+    }, 1200);
+    return () => clearInterval(interval);
+  }, [isPlayingTimeline, operationHistory.length]);
+
+  const replayPreview = useMemo(() => {
+    if (replayIndex === null) {
+      return null;
+    }
+    return operationHistory[replayIndex]?.snapshotText ?? null;
+  }, [operationHistory, replayIndex]);
+
   const handleTitleBlur = useCallback(async () => {
     if (!doc || title.trim() === doc.title.trim()) {
       return;
@@ -149,6 +248,38 @@ export const EditorPage = () => {
       setSavingTitle(false);
     }
   }, [doc, title]);
+
+  const handleTimelineIndex = useCallback((index: number) => {
+    setIsPlayingTimeline(false);
+    setReplayIndex(index);
+  }, []);
+
+  const handleToggleReplay = useCallback(() => {
+    if (!operationHistory.length) {
+      return;
+    }
+    setIsPlayingTimeline((current) => {
+      if (!current && replayIndex === null) {
+        setReplayIndex(0);
+      }
+      return !current;
+    });
+  }, [operationHistory.length, replayIndex]);
+
+  const handleApplyState = useCallback(
+    (entryId: string) => {
+      if (!editor) {
+        return;
+      }
+      const target = operationHistory.find((entry) => entry.id === entryId);
+      if (!target) {
+        return;
+      }
+      resolvingEntryRef.current = entryId;
+      editor.commands.setContent(target.snapshotJson);
+    },
+    [editor, operationHistory],
+  );
 
   if (error) {
     return (
@@ -199,11 +330,156 @@ export const EditorPage = () => {
             ))}
           </div>
         </div>
-        <div className="editor-surface">
-          {editor ? <EditorContent editor={editor} /> : <p>Connecting to collaboration server…</p>}
+        <div className="editor-layout">
+          <div className="editor-main">
+            <div className="editor-surface">
+              {editor ? (
+                <EditorContent editor={editor} />
+              ) : (
+                <p>Connecting to collaboration server…</p>
+              )}
+            </div>
+          </div>
+          <ConflictDebugger
+            history={operationHistory}
+            replayIndex={replayIndex}
+            replayPreview={replayPreview}
+            isPlaying={isPlayingTimeline}
+            onSelectIndex={handleTimelineIndex}
+            onTogglePlay={handleToggleReplay}
+            onApplyState={handleApplyState}
+          />
         </div>
       </section>
     </AppShell>
   );
 };
+
+const MAX_HISTORY = 200;
+
+const uniqueId = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return Math.random().toString(36).slice(2);
+};
+
+const computeDiff = (previousText: string, currentText: string): OperationDiff | undefined => {
+  if (previousText === currentText) {
+    return undefined;
+  }
+  let start = 0;
+  while (
+    start < previousText.length &&
+    start < currentText.length &&
+    previousText[start] === currentText[start]
+  ) {
+    start += 1;
+  }
+
+  let prevEnd = previousText.length - 1;
+  let currEnd = currentText.length - 1;
+  while (prevEnd >= start && currEnd >= start && previousText[prevEnd] === currentText[currEnd]) {
+    prevEnd -= 1;
+    currEnd -= 1;
+  }
+
+  return {
+    start,
+    end: Math.max(currEnd + 1, start),
+    removedText: previousText.slice(start, prevEnd + 1),
+    addedText: currentText.slice(start, currEnd + 1),
+  };
+};
+
+const determineKind = (diff?: OperationDiff): OperationKind => {
+  if (!diff) {
+    return 'unknown';
+  }
+  const hasAdded = Boolean(diff.addedText);
+  const hasRemoved = Boolean(diff.removedText);
+  if (hasAdded && hasRemoved) {
+    return 'format';
+  }
+  if (hasAdded) {
+    return 'insert';
+  }
+  if (hasRemoved) {
+    return 'delete';
+  }
+  return 'unknown';
+};
+
+const summarizeOperation = (
+  diff: OperationDiff | undefined,
+  actorLabel: string,
+  isResolution: boolean,
+): string => {
+  if (isResolution) {
+    return `${actorLabel} applied manual resolution`;
+  }
+  if (!diff) {
+    return `${actorLabel} performed a structural change`;
+  }
+  const snippet =
+    diff.addedText || diff.removedText
+      ? (diff.addedText || diff.removedText).slice(0, 30)
+      : '∅';
+  switch (determineKind(diff)) {
+    case 'insert':
+      return `${actorLabel} inserted “${snippet}”`;
+    case 'delete':
+      return `${actorLabel} removed “${snippet}”`;
+    case 'format':
+      return `${actorLabel} rewrote text near character ${diff.start}`;
+    default:
+      return `${actorLabel} changed the document`;
+  }
+};
+
+const flagConflicts = (entries: OperationEntry[]): OperationEntry[] => {
+  if (entries.length < 2) {
+    return entries;
+  }
+  const nextEntries = entries.map((entry) => ({
+    ...entry,
+    conflictsWith: [...entry.conflictsWith],
+  }));
+  const latestIndex = nextEntries.length - 1;
+  const latest = nextEntries[latestIndex];
+  if (!latest.diff) {
+    return nextEntries;
+  }
+  for (let index = latestIndex - 1; index >= 0; index -= 1) {
+    const candidate = nextEntries[index];
+    if (!candidate.diff) {
+      continue;
+    }
+    if (latest.timestamp - candidate.timestamp > 5000) {
+      break;
+    }
+    if (candidate.actor === latest.actor) {
+      continue;
+    }
+    if (overlaps(latest.diff, candidate.diff)) {
+      latest.conflictsWith = addUnique(latest.conflictsWith, candidate.id);
+      candidate.conflictsWith = addUnique(candidate.conflictsWith, latest.id);
+    }
+  }
+  return nextEntries;
+};
+
+const overlaps = (first: OperationDiff, second: OperationDiff): boolean => {
+  const firstEnd = first.start + Math.max(first.addedText.length, first.removedText.length);
+  const secondEnd = second.start + Math.max(second.addedText.length, second.removedText.length);
+  return first.start < secondEnd && second.start < firstEnd;
+};
+
+const addUnique = (list: string[], value: string): string[] => {
+  if (list.includes(value)) {
+    return list;
+  }
+  return [...list, value];
+};
+
 
