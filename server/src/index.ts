@@ -9,6 +9,7 @@ import { setupWSConnection } from 'y-websocket/bin/utils';
 import { config } from './config';
 import { DocumentStore } from './services/documentStore';
 import { createDocumentsRouter } from './routes/documents';
+import { createUsersRouter } from './routes/users';
 
 const app = express();
 const allowList = (process.env.CORS_ALLOWLIST ?? '*')
@@ -38,6 +39,8 @@ app.get('/health', (_req, res) => {
 });
 
 app.use('/api/docs', createDocumentsRouter(documentStore));
+app.use('/api/users', createUsersRouter());
+app.use('/uploads', express.static(path.join(config.storageRoot, 'uploads')));
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: config.wsPath });

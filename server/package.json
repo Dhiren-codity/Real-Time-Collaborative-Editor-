@@ -14,10 +14,12 @@
   "license": "MIT",
   "type": "commonjs",
   "dependencies": {
+    "@types/multer": "^2.0.0",
     "better-sqlite3": "^12.4.6",
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
+    "multer": "^2.0.2",
     "uuid": "^13.0.0",
     "ws": "^8.18.3",
     "y-leveldb": "^0.2.0",
