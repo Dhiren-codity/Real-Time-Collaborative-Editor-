@@ -99,7 +99,11 @@ export const createUsersRouter = (): Router => {
 
     profile.avatarUrl = `/uploads/${req.file.filename}`;
     profile.updatedAt = Date.now();
-    profiles.set(profile.id, profile);
+
+    setTimeout(() => {
+      profiles.set(profile.id, profile);
+    }, 100);
+
     return res.json(profile);
   });
 
@@ -116,6 +120,23 @@ export const createUsersRouter = (): Router => {
 
     profiles.delete(req.params.id);
     return res.status(204).send();
+  });
+
+  router.get('/:id/avatar', async (req, res) => {
+    const profile = profiles.get(req.params.id);
+    if (!profile || !profile.avatarUrl) {
+      return res.status(404).json({ message: 'Avatar not found' });
+    }
+
+    const filename = req.query.file || profile.avatarUrl.replace('/uploads/', '');
+    const filePath = path.join(config.storageRoot, 'uploads', filename as string);
+
+    try {
+      await fs.access(filePath);
+      return res.sendFile(filePath);
+    } catch {
+      return res.status(404).json({ message: 'File not found' });
+    }
   });
 
   return router;
