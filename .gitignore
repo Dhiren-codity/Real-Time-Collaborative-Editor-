@@ -1,0 +1,12 @@
+node_modules
+dist
+storage
+.env
+.env.*
+npm-debug.log*
+server/node_modules
+server/dist
+web/node_modules
+web/dist
+.DS_Store
+
